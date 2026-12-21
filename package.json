@@ -1,0 +1,46 @@
+{
+  "name": "bb-plugin-spill",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "Pavel Markov (https://github.com/markovpavel32)",
+  "homepage": "https://github.com/markovpavel32/bb-plugin-spill#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/markovpavel32/bb-plugin-spill.git"
+  },
+  "type": "module",
+  "description": "Run long build/test commands with their output on disk instead of in the model's context.",
+  "engines": {
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "bb": {
+    "name": "Spill",
+    "description": "Build/test logs stay on disk: the agent gets an exit code and a bounded tail, the user opens the full log in BB. Short TTL cleanup.",
+    "branding": {
+      "icon": "FileText"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^13.2.0",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.23",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.0"
+  }
+}

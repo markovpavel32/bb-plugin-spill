@@ -1,0 +1,270 @@
+#!/bin/sh
+# Spill — run a build/test command and keep its huge output out of the model.
+#
+# The full stdout+stderr stream goes to a log file in THIS thread's storage
+# ($BB_THREAD_STORAGE/spill/<id>.log). Only a bounded tail is printed, so a
+# 200k-line build log costs the agent a few KiB instead of a dead context.
+#
+# This wrapper is a plain shell tool: it inherits the calling shell's sandbox
+# and approvals, opens no new way to run anything, and cannot run a command
+# that the calling shell could not run itself.
+set -u
+umask 077
+
+# Hard caps. Flags clamp to them, so the agent's output can never be unbounded.
+SPILL_MAX_LINES=400
+TAIL_LINES_DEFAULT=60
+TAIL_BYTES_DEFAULT=4096
+TTL_HOURS_DEFAULT=${SPILL_TTL_HOURS:-6}
+
+usage() {
+  cat <<'EOF'
+Usage: spill <command> [options]
+
+  spill run [--tail-lines N] -- <command> [args...]
+        Run a command (exec, no shell parsing), send all of its output to a
+        log file, print exit code + a bounded tail. Pipes and redirections
+        need an explicit shell: spill run -- sh -c 'go test ./... | tail -50'
+  spill ls
+        List this thread's logs (oldest first).
+  spill show <log-id> [--tail-lines N]
+        Print a bounded tail of one log.
+  spill path <log-id>
+        Print the absolute path of a log (open it with: bb thread open <path>).
+  spill rm <log-id>...
+        Delete logs of this thread.
+  spill rm --all
+        Delete every log of this thread.
+  spill prune [--ttl-hours N]
+        Delete this thread's logs older than the TTL (default: SPILL_TTL_HOURS
+        or 6 hours).
+
+Limits: tail is 60 lines by default, up to 400 lines, and never more than
+4096 B. Logs live in $BB_THREAD_STORAGE/spill and only inside a
+BB thread.
+EOF
+}
+
+die() {
+  printf 'spill: %s\n' "$1" >&2
+  exit 2
+}
+
+is_int() {
+  case ${1:-} in
+    '' | *[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+clamp() {
+  # clamp <value> <maximum>
+  if [ "$1" -gt "$2" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi
+}
+
+# Thread storage is the only supported place: it is per-thread (the isolation
+# boundary), it is where BB's own file preview can open the log, and reading it
+# needs no server round-trip.
+root_dir() {
+  [ -n "${BB_THREAD_STORAGE:-}" ] || die "BB_THREAD_STORAGE is not set — spill only runs inside a BB thread"
+  [ -d "${BB_THREAD_STORAGE}" ] || die "thread storage missing: $BB_THREAD_STORAGE"
+  printf '%s/spill' "$BB_THREAD_STORAGE"
+}
+
+new_id() {
+  # Sortable UTC stamp + 6 hex chars of entropy.
+  printf '%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+}
+
+assert_id() {
+  case ${1:-} in
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) die "invalid log id: ${1:-}" ;;
+  esac
+}
+
+# Print the number of logs deleted. Best effort: an unreadable dir is not fatal.
+prune_dir() {
+  dir=$1
+  hours=$2
+  minutes=$((hours * 60))
+  removed=0
+  [ -d "$dir" ] || { printf '0'; return 0; }
+  for file in "$dir"/*.log; do
+    [ -e "$file" ] || continue
+    if [ -n "$(find "$file" -mmin +"$minutes" -print 2>/dev/null)" ]; then
+      rm -f "$file" "${file%.log}.meta" && removed=$((removed + 1))
+    fi
+  done
+  printf '%s' "$removed"
+}
+
+# Cap bytes before counting lines. Even a single huge line must not be
+# buffered in a shell variable or lost entirely when the tail is cut.
+bounded_tail() {
+  tail -c "$TAIL_BYTES_DEFAULT" "$1" | tail -n "$2"
+}
+
+cmd_run() {
+  tail_lines=$TAIL_LINES_DEFAULT
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --tail-lines)
+        shift
+        is_int "${1:-}" || die "--tail-lines needs a number"
+        tail_lines=$1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*) die "unknown option $1 (put the command after --)" ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || die "nothing to run — spill run -- <command>"
+  if [ "$tail_lines" -lt 1 ]; then
+    die "--tail-lines must be at least 1"
+  fi
+  tail_lines=$(clamp "$tail_lines" "$SPILL_MAX_LINES")
+
+  root=$(root_dir)
+  mkdir -p "$root" || die "cannot create $root"
+
+  id=$(new_id)
+  log="$root/$id.log"
+  meta="$root/$id.meta"
+  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  # No argv and no cwd in the meta file: a build command can carry a token.
+  printf 'started_at=%s\n' "$started" >"$meta"
+
+  # "$@" is exec'd as-is: quoting survives, no re-parsing, no injection.
+  "$@" >"$log" 2>&1
+  code=$?
+
+  size=$(wc -c <"$log" | tr -d ' ')
+  total_lines=$(wc -l <"$log" | tr -d ' ')
+  {
+    printf 'finished_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'exit_code=%s\n' "$code"
+    printf 'bytes=%s\n' "$size"
+    printf 'lines=%s\n' "$total_lines"
+  } >>"$meta"
+
+  printf '[spill] exit=%s bytes=%s lines=%s id=%s\n' "$code" "$size" "$total_lines" "$id"
+  printf '[spill] log=%s\n' "$log"
+  if [ "$total_lines" -gt "$tail_lines" ]; then
+    printf '[spill] tail=last %s of %s lines; more: spill show %s --tail-lines 400\n' "$tail_lines" "$total_lines" "$id"
+  fi
+  printf -- '--- tail ---\n'
+  bounded_tail "$log" "$tail_lines"
+  exit "$code"
+}
+
+cmd_ls() {
+  root=$(root_dir)
+  found=0
+  for meta in "$root"/*.meta; do
+    [ -e "$meta" ] || continue
+    found=1
+    id=${meta##*/}
+    id=${id%.meta}
+    exit_code=$(sed -n 's/^exit_code=//p' "$meta" | head -n 1)
+    bytes=$(sed -n 's/^bytes=//p' "$meta" | head -n 1)
+    lines=$(sed -n 's/^lines=//p' "$meta" | head -n 1)
+    printf '%s  exit=%s  %s B  %s lines\n' \
+      "$id" "${exit_code:-running}" "${bytes:-?}" "${lines:-?}"
+  done
+  [ "$found" = 1 ] || printf 'no spill logs in this thread\n'
+}
+
+cmd_show() {
+  [ $# -gt 0 ] || die "usage: spill show <log-id> [--tail-lines N]"
+  id=$1
+  shift
+  assert_id "$id"
+  lines=$TAIL_LINES_DEFAULT
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --tail-lines)
+        shift
+        is_int "${1:-}" || die "--tail-lines needs a number"
+        lines=$1
+        ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  if [ "$lines" -lt 1 ]; then
+    die "--tail-lines must be at least 1"
+  fi
+  lines=$(clamp "$lines" "$SPILL_MAX_LINES")
+  root=$(root_dir)
+  log="$root/$id.log"
+  [ -f "$log" ] || die "no such log: $id"
+  printf '[spill] log=%s\n' "$log"
+  bounded_tail "$log" "$lines"
+}
+
+cmd_path() {
+  [ $# -eq 1 ] || die "usage: spill path <log-id>"
+  assert_id "$1"
+  root=$(root_dir)
+  [ -f "$root/$1.log" ] || die "no such log: $1"
+  printf '%s\n' "$root/$1.log"
+}
+
+cmd_rm() {
+  [ $# -gt 0 ] || die "usage: spill rm <log-id>... | --all"
+  root=$(root_dir)
+  if [ "$1" = "--all" ]; then
+    [ $# -eq 1 ] || die "rm --all takes no log ids"
+    removed=0
+    for file in "$root"/*.log "$root"/*.meta; do
+      [ -e "$file" ] || continue
+      rm -f "$file" && removed=$((removed + 1))
+    done
+    printf 'removed %s file(s) from %s\n' "$removed" "$root"
+    return 0
+  fi
+  for id in "$@"; do
+    assert_id "$id"
+    [ -f "$root/$id.log" ] || die "no such log: $id"
+    rm -f "$root/$id.log" "$root/$id.meta"
+    printf 'removed %s\n' "$id"
+  done
+}
+
+cmd_prune() {
+  hours=$TTL_HOURS_DEFAULT
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --ttl-hours)
+        shift
+        is_int "${1:-}" || die "--ttl-hours needs a number"
+        hours=$1
+        ;;
+      *) die "unknown option $1" ;;
+    esac
+    shift
+  done
+  root=$(root_dir)
+  removed=$(prune_dir "$root" "$hours")
+  printf 'pruned %s log(s) older than %s h from %s\n' "$removed" "$hours" "$root"
+}
+
+[ $# -gt 0 ] || { usage; exit 2; }
+
+command=$1
+shift
+case $command in
+  run) cmd_run "$@" ;;
+  ls) cmd_ls "$@" ;;
+  show) cmd_show "$@" ;;
+  path) cmd_path "$@" ;;
+  rm) cmd_rm "$@" ;;
+  prune) cmd_prune "$@" ;;
+  help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
